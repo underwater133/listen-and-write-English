@@ -4,6 +4,17 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.8] - 2026-12-09
+
+### 修复
+
+- **「发现 TED」搜索报 410**：TED 已下线 `https://www.ted.com/api/search`
+  （返回 410 Gone，提示该接口已退役）。搜索/浏览改走站点自己的 GraphQL 网关
+  `https://gql.ted.com/graphql`（`TalkIndexSearch` 查询），
+  四种排序（最热门 / 相关度 / 最新 / 最早）与翻页全部恢复
+- 新查询必须显式传 `category: VIDEOS`：少了它，带排序的请求会被路由到报错的
+  subgraph（`Subgraph errors redacted`）；`talkFilters` 为必填输入，空对象也要带上
+
 ## [0.1.7] - 2026-11-06
 
 ### 新增

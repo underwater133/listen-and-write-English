@@ -1,25 +1,49 @@
 /**
  * TED 搜索/浏览（宿主代理）
  *
- * TED 站内搜索走 Algolia：POST https://www.ted.com/api/search，
- * body 是 JSON 数组，每个元素 {indexName, params}；响应为 {results: [...]}。
+ * ⚠️ 2026-12-09 实测：老的 Algolia 代理通道已下线
+ *   POST https://www.ted.com/api/search → HTTP 410 Gone
+ *   {"error":"gone","message":"The /api/search endpoint has been retired and is no longer available."}
+ *   TED 站点改版后，站内搜索迁到了 GraphQL 网关 https://gql.ted.com/graphql。
+ *
+ * 现在走站点自己的 TalkIndexSearch 查询（2026-12-09 实测，无需登录）：
+ *
+ *   query TalkIndexSearch($q: String!, $filters: SearchTalkFilters!,
+ *                         $sort: SearchTalkSort!, $page: Int, $perPage: Int) {
+ *     search(q: $q, category: VIDEOS, talkFilters: $filters,
+ *            talkSort: $sort, page: $page, perPage: $perPage) { ... }
+ *   }
+ *
+ *   - q 允空串：空串 = 浏览全部（totalCount 7750），四种排序都生效
+ *   - sort 枚举：RELEVANCE / POPULAR / NEWEST / OLDEST（与旧的 4 个索引一一对应）
+ *   - perPage 上限 30；page 从 1 开始
+ *
+ * ⚠️ 两个坑（都实测踩过，别改）：
+ *   1. search 的 category 参数必须显式传 VIDEOS。少了它，带 talkSort 的请求会被
+ *      路由到一个报错的 subgraph，返回 {"errors":[{"message":"Subgraph errors redacted"}]}
+ *      （2026-12-09 排查时因为漏了这个参数，误判成「TED 不再支持排序」）。
+ *   2. talkFilters 是 NonNull 输入类型，必须传（空对象即可），不能传 null。
  *
  * ⚠️ 为什么由宿主代理而不是 webview 直接 fetch：
  *   webview 的 CSP 不可能放行 https: 的 connect-src（等于对任意域开放），
  *   且 TED 有 UA 反爬（非浏览器 UA 反而更稳 —— 需 curl UA，见 sources/ted.ts）。
  *   宿主侧请求 + postMessage 回传是唯一可控的路径。
- *
- * indexName 支持 4 种排序（2026-09-18 实测全部可用，响应里的 "index"
- * 字段即回显实际索引名）：
- *   relevance（默认，等价于带 hash 的 alias）/ popular / newest / oldest
  */
 
-const SEARCH_URL = 'https://www.ted.com/api/search';
+const GQL_URL = 'https://gql.ted.com/graphql';
 
 /** 每页条数（列表卡片较高，10 条一屏正好） */
 export const PAGE_SIZE = 10;
 
+/** 界面排序 → GraphQL 枚举 */
 export type TedSort = 'relevance' | 'popular' | 'newest' | 'oldest';
+
+const SORT_ENUM: Record<TedSort, string> = {
+  relevance: 'RELEVANCE',
+  popular: 'POPULAR',
+  newest: 'NEWEST',
+  oldest: 'OLDEST',
+};
 
 export interface TedHit {
   /** TED 的 talk 数字 id（如 113508） */
@@ -27,7 +51,7 @@ export interface TedHit {
   title: string;
   slug: string;
   speakers: string;
-  /** 秒（TED 返回的是字符串） */
+  /** 秒（TED 返回的可能是字符串） */
   durationSec: number;
   /** 封面缩略图 URL（已挑好尺寸） */
   thumb: string;
@@ -41,19 +65,36 @@ export interface TedSearchPage {
   sort: TedSort;
 }
 
-function request(url: string, body: string): Promise<{ status: number; body: string }> {
+/** 站点列表页用的就是这条查询（字段按需裁剪，保留卡片要用的部分） */
+const SEARCH_QUERY = `query TalkIndexSearch($q: String!, $filters: SearchTalkFilters!, $sort: SearchTalkSort!, $page: Int, $perPage: Int) {
+  search(q: $q, category: VIDEOS, talkFilters: $filters, talkSort: $sort, page: $page, perPage: $perPage) {
+    pageInfo { page perPage totalCount pageCount }
+    results {
+      __typename
+      ... on SearchTalk { id slug title speakers durationSeconds thumbnailUrl }
+    }
+  }
+}`;
+
+/**
+ * 发一次 GraphQL 请求。
+ *
+ * TED 的 GraphQL 网关和其它接口一样：错误可能藏在 200 的 errors 数组里，
+ * 不能只看状态码，否则会把「业务失败」当成「空结果」。
+ */
+function request(body: string): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
-    const u = new URL(url);
     const data = Buffer.from(body);
     const req = require('https').request(
       {
-        hostname: u.hostname,
-        path: u.pathname + u.search,
+        hostname: 'gql.ted.com',
+        path: '/graphql',
         method: 'POST',
         headers: {
           'User-Agent': 'curl/8.4.0', // TED 反爬：浏览器 UA 反而被拒，见 sources/ted.ts
           'Content-Type': 'application/json',
           'Content-Length': data.length,
+          Accept: 'application/json',
           'Accept-Encoding': 'gzip',
         },
         timeout: 30000,
@@ -67,7 +108,9 @@ function request(url: string, body: string): Promise<{ status: number; body: str
           try {
             if (enc.includes('gzip')) b = require('zlib').gunzipSync(b);
             else if (enc.includes('br')) b = require('zlib').brotliDecompressSync(b);
-          } catch { /* 保留原始字节 */ }
+          } catch {
+            /* 保留原始字节 */
+          }
           resolve({ status: res.statusCode, body: b.toString('utf8') });
         });
       }
@@ -79,56 +122,9 @@ function request(url: string, body: string): Promise<{ status: number; body: str
   });
 }
 
-/** 从 photos 里挑一张适合做列表缩略图的 URL（优先小尺寸横向图） */
-function pickThumb(hit: any): string {
-  const photos = hit.photos || [];
-  for (const p of photos) {
-    const sizes = p.photo_sizes || [];
-    // 1350x675（aspect 36）是列表横图；其次 embed 2880x1620；再次任意
-    const small = sizes.find((s: any) => s.talkstar_aspect_ratio_id === 36);
-    if (small) return small.url;
-    const embed = sizes.find((s: any) => s.talkstar_aspect_ratio_id === 2);
-    if (embed) return embed.url;
-    if (sizes[0]) return sizes[0].url;
-  }
-  return '';
-}
-
-/** slug → 可被 TED 源适配器处理的 talk 页面 URL */
-export function tedHitUrl(slug: string): string {
-  return 'https://www.ted.com/talks/' + slug;
-}
-
-/**
- * 搜索/浏览 TED talks。
- * @param query 关键词（空串 = 浏览）
- * @param sort 排序方式（对应 TED 站点的 4 种索引）
- * @param page 从 0 开始
- */
-export async function tedApiSearch(
-  query: string,
-  sort: TedSort,
-  page: number
-): Promise<TedSearchPage> {
-  const payload = [
-    {
-      indexName: sort,
-      params: {
-        attributeForDistinct: 'objectID',
-        distinct: 1,
-        facets: ['subtitle_languages', 'tags'],
-        highlightPostTag: '__/ais-highlight__',
-        highlightPreTag: '__ais-highlight__',
-        // 每页 10 条：一屏能看完，翻页比长列表滚动更好定位（2026-09-19 调整）
-        hitsPerPage: PAGE_SIZE,
-        maxValuesPerFacet: 500,
-        page: Math.max(0, page | 0),
-        query: query || '',
-      },
-    },
-  ];
-
-  const r = await request(SEARCH_URL, JSON.stringify(payload));
+/** 发 GraphQL 查询并返回 data 段；HTTP / errors 都转成可读异常 */
+async function gql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+  const r = await request(JSON.stringify({ operationName: 'TalkIndexSearch', query, variables }));
   if (r.status !== 200) {
     throw new Error('TED 搜索接口返回 ' + r.status);
   }
@@ -139,23 +135,68 @@ export async function tedApiSearch(
   } catch {
     throw new Error('TED 搜索接口返回非 JSON（可能是反爬页）');
   }
-  const first = parsed && parsed.results && parsed.results[0];
-  if (!first) throw new Error('TED 搜索接口返回结构异常');
+  if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+    const msg = parsed.errors.map((e: any) => String(e?.message ?? e)).join('；');
+    throw new Error('TED 搜索接口报错：' + msg);
+  }
+  if (!parsed.data) throw new Error('TED 搜索接口返回结构异常');
+  return parsed.data as T;
+}
 
-  const hits: TedHit[] = (first.hits || []).map((h: any) => ({
-    id: String(h.objectID ?? ''),
-    title: String(h.title ?? '(无标题)'),
-    slug: String(h.slug ?? ''),
-    speakers: String(h.speakers ?? ''),
-    durationSec: Math.round(Number(h.duration) || 0),
-    thumb: pickThumb(h),
-  }));
+/** slug → 可被 TED 源适配器处理的 talk 页面 URL */
+export function tedHitUrl(slug: string): string {
+  return 'https://www.ted.com/talks/' + slug;
+}
 
+/**
+ * 搜索/浏览 TED talks。
+ * @param query 关键词（空串 = 浏览）
+ * @param sort 排序方式（对应 TED 站点的 4 种排序）
+ * @param page 从 0 开始
+ */
+export async function tedApiSearch(
+  query: string,
+  sort: TedSort,
+  page: number
+): Promise<TedSearchPage> {
+  const q = query.trim();
+  const p = Math.max(0, page | 0);
+  const sortEnum = SORT_ENUM[sort] ?? SORT_ENUM.popular;
+
+  const data = await gql<any>(SEARCH_QUERY, {
+    q,
+    // ⚠️ 空对象即可；不要省略（NonNull），也不要传 null
+    filters: { topicGroups: [] },
+    sort: sortEnum,
+    page: p + 1, // GraphQL 页码 1 基
+    perPage: PAGE_SIZE,
+  });
+
+  const s = data.search ?? {};
+  const results: any[] = Array.isArray(s.results) ? s.results : [];
+  const hits: TedHit[] = [];
+  for (const r of results) {
+    // category: VIDEOS 下应该全是 SearchTalk；防御性过滤，避免 people/pages 混进来
+    if (r?.__typename && r.__typename !== 'SearchTalk') continue;
+    const slug = String(r?.slug ?? '');
+    if (!slug) continue;
+    hits.push({
+      id: String(r?.id ?? ''),
+      title: String(r?.title ?? '(无标题)'),
+      slug,
+      speakers: Array.isArray(r?.speakers) ? r.speakers.join(', ') : String(r?.speakers ?? ''),
+      durationSec: Math.round(Number(r?.durationSeconds) || 0),
+      thumb: String(r?.thumbnailUrl ?? ''),
+    });
+  }
+
+  const pi = s.pageInfo ?? {};
   return {
     hits,
-    nbHits: Number(first.nbHits) || 0,
-    page: Number(first.page) || 0,
-    nbPages: Number(first.nbPages) || 0,
+    nbHits: Number(pi.totalCount) || 0,
+    // 回传 0 基页码，和 webview 的分页按钮同一口径
+    page: Math.max(0, (Number(pi.page) || p + 1) - 1),
+    nbPages: Number(pi.pageCount) || 0,
     sort,
   };
 }

@@ -1762,7 +1762,8 @@ export class PracticePanel {
 
       /**
        * TED 浏览/搜索（宿主代理）：webview 不能跨域，且 TED 有 UA 反爬，
-       * 必须由宿主 POST api/search 再把结果 postMessage 回来。
+       * 必须由宿主转发 gql.ted.com 再把结果 postMessage 回来
+       * （老的 www.ted.com/api/search 已于 2026-12 下线，返回 410）。
        */
       case 'tedSearch': {
         try {
